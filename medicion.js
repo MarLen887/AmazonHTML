@@ -5,6 +5,7 @@
    Fase 3: medición oculta (rutas, clics, errores…), panel del equipo y
            exportación a JSON. El panel se abre escribiendo «medir» en la
            página (fuera de un campo de texto) o con Alt+Shift+M.
+   Fase 4: pantalla final con el enlace al cuestionario (Google Forms).
    - Todas las sesiones se guardan en localStorage (se conservan entre
      participantes en el mismo navegador, para exportarlas al final).
    - La sesión activa se guarda en sessionStorage (una por pestaña).
@@ -15,6 +16,12 @@
   const LS_SESIONES = 'amz-med-sesiones';
   const SS_ACTIVA = 'amz-med-activa';
   const SK_PROTO = 'amzproto-v2'; // estado del prototipo (carrito, pedidos, Prime…)
+
+  /* ---------- Cuestionario final (Google Forms) ---------- */
+  const FORM_URL = 'https://docs.google.com/forms/d/e/1FAIpQLSfBheFNBMDWFUHd1OXFqQCOFwFFRrlpcmCq9roUMRPvaIgPOg/viewform';
+  // Campo del alias para dejarlo prellenado, p. ej. 'entry.123456789'.
+  // Se obtiene en Forms: ⋮ → «Obtener enlace prellenado». Vacío = el usuario escribe su alias.
+  const FORM_CAMPO_ALIAS = '';
 
   /* ---------- Almacenamiento ---------- */
   const Store = {
@@ -91,6 +98,15 @@
     #medBar .med-skip.confirmar{background:var(--cta);color:var(--cta-ink);border-color:var(--cta)}
     #medBar.ok{background:#067d62;border-bottom-color:#067d62}
     .buy{top:calc(12px + var(--med-h, 0px))}
+    #medBar a.med-skip{text-decoration:none;display:inline-block}
+    #medFin{z-index:200}
+    #medFin .modal{max-width:460px;text-align:center;justify-items:center}
+    #medFin h2{margin:0;font-size:24px}
+    #medFin p{margin:0;color:var(--muted)}
+    #medFin .med-ico{font-size:44px;line-height:1}
+    #medFin .med-alias{display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:10px 14px;width:100%}
+    #medFin .med-alias code{font-size:18px;font-weight:700;color:var(--ink)}
+    #medFin a.btn{text-decoration:none;display:block;box-sizing:border-box;text-align:center}
     #medPanel{z-index:300}
     #medPanel .modal{max-width:520px}
     #medPanel h2{margin:0;font-size:20px}
@@ -250,7 +266,10 @@
     s.eventos.push({ t, tipo: 'tarea_fin', tarea: T.id, resultado });
     iniciarTarea(s, s.tareaIdx + 1);
     Store.upsert(s);
-    pintarBarra(s, resultado === 'completada');
+    const completada = resultado === 'completada';
+    pintarBarra(s, completada);
+    // Si se completó, la pantalla final aparece después del mensaje verde (ver pintarBarra)
+    if (s.tareasTerminadas && !completada) mostrarFinal(s);
   }
 
   function revisar() {
@@ -281,10 +300,13 @@
         <span class="med-n"></span>
         <p class="med-t" aria-live="polite"></p>
         <button type="button" class="med-skip">No pude, siguiente</button>
+        <a class="med-skip med-form" target="_blank" rel="noopener" hidden>Contestar cuestionario</a>
       </div>`;
     document.body.prepend(barra);
 
-    const skip = barra.querySelector('.med-skip');
+    barra.querySelector('.med-form').addEventListener('click', marcarFormularioAbierto);
+
+    const skip = barra.querySelector('button.med-skip');
     skip.addEventListener('click', () => {
       if (!skip.classList.contains('confirmar')) {
         skip.classList.add('confirmar');
@@ -305,7 +327,7 @@
 
   function restaurarSkip() {
     clearTimeout(skipT);
-    const skip = barra.querySelector('.med-skip');
+    const skip = barra.querySelector('button.med-skip');
     skip.classList.remove('confirmar');
     skip.textContent = 'No pude, siguiente';
   }
@@ -314,13 +336,17 @@
     if (!barra) crearBarra();
     const n = barra.querySelector('.med-n');
     const t = barra.querySelector('.med-t');
-    const skip = barra.querySelector('.med-skip');
+    const skip = barra.querySelector('button.med-skip');
+    const form = barra.querySelector('.med-form');
     const contenido = () => {
       barra.classList.remove('ok');
+      form.hidden = true;
       if (s.tareasTerminadas) {
         n.textContent = 'Listo';
-        t.textContent = '¡Terminaste todas las tareas! Gracias por participar.';
+        t.textContent = '¡Terminaste todas las tareas! Falta un último paso: el cuestionario.';
         skip.hidden = true;
+        form.href = urlFormulario(s.alias);
+        form.hidden = false;
       } else {
         n.textContent = `Tarea ${s.tareaIdx + 1} de ${TAREAS.length}`;
         t.textContent = TAREAS[s.tareaIdx].texto;
@@ -333,7 +359,10 @@
       n.textContent = '✓';
       t.textContent = '¡Tarea completada!';
       skip.hidden = true;
-      flashT = setTimeout(contenido, 1600);
+      flashT = setTimeout(() => {
+        contenido();
+        if (s.tareasTerminadas) mostrarFinal(s);
+      }, 1600);
     } else {
       contenido();
     }
@@ -347,12 +376,78 @@
     }
     pintarBarra(s, false);
     if (!s.fin) activarMedicion();
+    if (s.tareasTerminadas) mostrarFinal(s);
 
     // Revisa el estado después de cada interacción (cuando el prototipo ya la procesó)
     const programar = () => setTimeout(revisar, 0);
     ['click', 'change', 'submit', 'keyup'].forEach(ev => document.addEventListener(ev, programar, true));
     window.addEventListener('hashchange', programar);
     setInterval(revisar, 1500); // respaldo
+  }
+
+  /* =====================================================================
+     Fase 4 · Pantalla final y cuestionario
+     ===================================================================== */
+  function urlFormulario(alias) {
+    if (!FORM_CAMPO_ALIAS) return FORM_URL;
+    const u = new URL(FORM_URL);
+    u.searchParams.set('usp', 'pp_url');
+    u.searchParams.set(FORM_CAMPO_ALIAS, alias);
+    return u.toString();
+  }
+
+  function marcarFormularioAbierto() {
+    const s = sesionActiva();
+    if (!s || s.formulario_abierto) return;
+    s.formulario_abierto = new Date().toISOString();
+    Store.upsert(s);
+  }
+
+  async function copiar(texto, boton) {
+    try {
+      await navigator.clipboard.writeText(texto);
+    } catch {
+      const tmp = document.createElement('textarea');
+      tmp.value = texto;
+      document.body.appendChild(tmp);
+      tmp.select();
+      document.execCommand('copy');
+      tmp.remove();
+    }
+    const antes = boton.textContent;
+    boton.textContent = '¡Copiado!';
+    setTimeout(() => { boton.textContent = antes; }, 1500);
+  }
+
+  function mostrarFinal(s) {
+    if (document.getElementById('medFin')) return;
+    const fin = document.createElement('div');
+    fin.id = 'medFin';
+    fin.className = 'overlay';
+    const prellenado = !!FORM_CAMPO_ALIAS;
+    fin.innerHTML = `
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="medFT">
+        <div class="med-ico" aria-hidden="true">🎉</div>
+        <h2 id="medFT">¡Gracias, ${s.alias}!</h2>
+        <p>Terminaste la prueba. Último paso: contesta un cuestionario cortito (10 preguntas, como 1 minuto) sobre cómo te fue.</p>
+        <div class="med-alias">
+          <span>Tu alias:</span> <code>${s.alias}</code>
+          ${prellenado ? '' : '<button type="button" class="btn second sm" data-fin="copiar">Copiar</button>'}
+        </div>
+        ${prellenado ? '' : '<p><small>En el cuestionario escribe este mismo alias.</small></p>'}
+        <a class="btn primary" href="${urlFormulario(s.alias)}" target="_blank" rel="noopener" data-fin="form">Abrir cuestionario</a>
+        <button type="button" class="link" data-fin="cerrar">Cerrar</button>
+      </div>`;
+    document.body.appendChild(fin);
+    fin.querySelector('[data-fin="form"]').focus();
+
+    fin.addEventListener('click', e => {
+      const b = e.target.closest('[data-fin]');
+      if (!b) return;
+      if (b.dataset.fin === 'copiar') copiar(s.alias, b);
+      else if (b.dataset.fin === 'form') { marcarFormularioAbierto(); fin.remove(); }
+      else if (b.dataset.fin === 'cerrar') fin.remove();
+    });
   }
 
   /* =====================================================================
@@ -461,6 +556,7 @@
       inicio: s.inicio,
       fin: s.fin,
       estado: s.fin ? 'terminada' : 'en_curso',
+      abrio_cuestionario: !!s.formulario_abierto,
       duracion_total_s: seg(finTotal),
       dispositivo: s.dispositivo,
       totales: {
