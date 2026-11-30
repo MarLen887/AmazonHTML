@@ -2,6 +2,9 @@
    Medición de usabilidad · módulo independiente del prototipo
    Fase 1: registro con alias e inicio de la sesión de medición.
    Fase 2: barra de tareas y detección automática de tareas completadas.
+   Fase 3: medición oculta (rutas, clics, errores…), panel del equipo y
+           exportación a JSON. El panel se abre escribiendo «medir» en la
+           página (fuera de un campo de texto) o con Alt+Shift+M.
    - Todas las sesiones se guardan en localStorage (se conservan entre
      participantes en el mismo navegador, para exportarlas al final).
    - La sesión activa se guarda en sessionStorage (una por pestaña).
@@ -64,6 +67,7 @@
     sesion: sesionActiva,
     registrar,
     todas: () => Store.all(),
+    exportar: () => construirExport(),
     tareaActual: () => { const s = sesionActiva(); return s && TAREAS[s.tareaIdx] ? TAREAS[s.tareaIdx].id : null; },
   });
 
@@ -87,6 +91,15 @@
     #medBar .med-skip.confirmar{background:var(--cta);color:var(--cta-ink);border-color:var(--cta)}
     #medBar.ok{background:#067d62;border-bottom-color:#067d62}
     .buy{top:calc(12px + var(--med-h, 0px))}
+    #medPanel{z-index:300}
+    #medPanel .modal{max-width:520px}
+    #medPanel h2{margin:0;font-size:20px}
+    #medPanel .med-lista{margin:0;padding:0;list-style:none;display:grid;gap:4px;max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+    #medPanel .med-lista li{display:flex;justify-content:space-between;gap:12px}
+    #medPanel .med-lista small{color:var(--muted)}
+    #medPanel .med-acts{display:grid;gap:8px}
+    #medPanel .med-peligro{border-color:var(--bad);color:var(--bad)}
+    #medPanel .med-peligro.confirmar{background:var(--bad);color:#fff}
     @media (max-width:600px){
       #medBar .med-in{flex-wrap:wrap;gap:6px 10px}
       #medBar .med-t{flex-basis:100%;order:3;font-size:14px}
@@ -212,7 +225,12 @@
   function iniciarTarea(s, idx) {
     const st = proto();
     s.tareaIdx = idx;
-    if (idx >= TAREAS.length) { s.tareasTerminadas = true; return; }
+    if (idx >= TAREAS.length) {
+      s.tareasTerminadas = true;
+      s.fin = new Date().toISOString();
+      s.fin_ms = msDesdeInicio(s);
+      return;
+    }
     const T = TAREAS[idx];
     const t = msDesdeInicio(s);
     s.base = T.base(st);
@@ -328,6 +346,7 @@
       Store.upsert(s);
     }
     pintarBarra(s, false);
+    if (!s.fin) activarMedicion();
 
     // Revisa el estado después de cada interacción (cuando el prototipo ya la procesó)
     const programar = () => setTimeout(revisar, 0);
@@ -336,11 +355,271 @@
     setInterval(revisar, 1500); // respaldo
   }
 
+  /* =====================================================================
+     Fase 3 · Medición oculta
+     Solo se registra mientras hay tareas en curso. Eventos crudos:
+       pantalla {ruta} · clic {objetivo, muerto} · busqueda {texto}
+       error_formulario {campos} · ayuda {via} · deshacer · recarga
+     ===================================================================== */
+  const INTERACTIVO = 'a,button,input,select,textarea,label,summary,option,[data-act],' +
+    '[role="button"],[role="link"],[role="tab"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+  const PROPIO = '#medBar,#medGate,#medPanel';
+
+  const rutaActual = () => location.hash.slice(1) || 'inicio';
+  const midiendo = () => { const s = sesionActiva(); return !!s && !s.fin && !s.tareasTerminadas; };
+
+  function describir(el) {
+    const act = el.closest('[data-act]');
+    if (act) return act.dataset.act + (act.dataset.arg ? ':' + act.dataset.arg : '');
+    const txt = (el.getAttribute('aria-label') || el.innerText || el.value || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+    return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (txt ? ` "${txt}"` : '');
+  }
+
+  function activarMedicion() {
+    const yaHabiaPantallas = (sesionActiva().eventos || []).some(e => e.tipo === 'pantalla');
+    if (yaHabiaPantallas) registrar('recarga', { ruta: rutaActual() });
+    registrar('pantalla', { ruta: rutaActual() });
+
+    window.addEventListener('hashchange', () => {
+      if (!midiendo()) return;
+      const ruta = rutaActual();
+      registrar('pantalla', { ruta });
+      if (ruta === 'ayuda') registrar('ayuda', { via: 'centro_ayuda' });
+    });
+
+    document.addEventListener('click', e => {
+      const el = e.target instanceof Element ? e.target : null;
+      if (!el || el.closest(PROPIO) || !midiendo()) return;
+      const muerto = !el.closest(INTERACTIVO);
+      registrar('clic', { objetivo: describir(el), muerto, ruta: rutaActual() });
+
+      const act = el.closest('[data-act]')?.dataset.act;
+      if (act === 'helpQuick') registrar('ayuda', { via: 'ayuda_rapida' });
+      if (el.closest('#tAct')) registrar('deshacer', { ruta: rutaActual() });
+      if (act === 'stepNext') {
+        // El prototipo valida la dirección al dar «Continuar»; si hay errores marca los campos
+        setTimeout(() => {
+          const campos = [...document.querySelectorAll('#app [aria-invalid="true"]')].map(n => n.id.replace(/^a_/, ''));
+          if (campos.length) registrar('error_formulario', { campos });
+        }, 0);
+      }
+    }, true);
+
+    const form = document.getElementById('searchForm');
+    if (form) form.addEventListener('submit', () => {
+      if (!midiendo()) return;
+      const q = document.getElementById('q');
+      registrar('busqueda', { texto: q ? q.value.trim() : '' });
+    }, true);
+  }
+
+  /* ---------- Resumen (se calcula al exportar) ---------- */
+  const seg = ms => Math.round(ms / 100) / 10;
+  const compactar = arr => arr.filter((x, i) => x !== arr[i - 1]);
+  const contarRegresos = ruta => ruta.reduce((n, r, i) => n + (i >= 2 && r === ruta[i - 2] ? 1 : 0), 0);
+  const promedio = xs => (xs.length ? Math.round((xs.reduce((a, b) => a + b, 0) / xs.length) * 10) / 10 : null);
+
+  function resumirSesion(s) {
+    const ev = s.eventos || [];
+    const finTotal = s.fin_ms != null ? s.fin_ms : (ev.length ? ev[ev.length - 1].t : 0);
+    const pantallasEv = ev.filter(e => e.tipo === 'pantalla');
+
+    const tareas = (s.tareas || []).map(tr => {
+      const fin = tr.fin_ms != null ? tr.fin_ms : finTotal;
+      const dentro = ev.filter(e => e.t >= tr.inicio_ms && e.t < fin);
+      const previa = [...pantallasEv].reverse().find(e => e.t <= tr.inicio_ms);
+      const ruta = compactar([...(previa ? [previa.ruta] : []), ...dentro.filter(e => e.tipo === 'pantalla').map(e => e.ruta)]);
+      const clics = dentro.filter(e => e.tipo === 'clic');
+      const def = TAREAS.find(T => T.id === tr.id);
+      return {
+        id: tr.id,
+        tarea: def ? def.texto : '',
+        resultado: tr.resultado || 'sin_terminar',
+        tiempo_s: seg(fin - tr.inicio_ms),
+        clics: clics.length,
+        clics_muertos: clics.filter(c => c.muerto).length,
+        pantallas_visitadas: Math.max(ruta.length - 1, 0),
+        regresos: contarRegresos(ruta),
+        ruta,
+        busquedas: dentro.filter(e => e.tipo === 'busqueda').map(e => e.texto),
+        errores_formulario: dentro.filter(e => e.tipo === 'error_formulario').length,
+        uso_ayuda: dentro.filter(e => e.tipo === 'ayuda').length,
+        deshacer: dentro.filter(e => e.tipo === 'deshacer').length,
+        ...(tr.detalle ? { detalle: tr.detalle } : {}),
+      };
+    });
+
+    const porPantalla = {};
+    pantallasEv.forEach((e, i) => {
+      const hasta = i + 1 < pantallasEv.length ? pantallasEv[i + 1].t : finTotal;
+      porPantalla[e.ruta] = seg((porPantalla[e.ruta] || 0) * 1000 + Math.max(hasta - e.t, 0));
+    });
+
+    const suma = k => tareas.reduce((n, t) => n + t[k], 0);
+    return {
+      alias: s.alias,
+      inicio: s.inicio,
+      fin: s.fin,
+      estado: s.fin ? 'terminada' : 'en_curso',
+      duracion_total_s: seg(finTotal),
+      dispositivo: s.dispositivo,
+      totales: {
+        tareas_completadas: tareas.filter(t => t.resultado === 'completada').length,
+        tareas_abandonadas: tareas.filter(t => t.resultado === 'abandonada').length,
+        clics: suma('clics'),
+        clics_muertos: suma('clics_muertos'),
+        regresos: suma('regresos'),
+        errores_formulario: suma('errores_formulario'),
+        uso_ayuda: suma('uso_ayuda'),
+        busquedas: tareas.reduce((n, t) => n + t.busquedas.length, 0),
+      },
+      tareas,
+      tiempo_por_pantalla_s: porPantalla,
+      eventos: ev,
+    };
+  }
+
+  function construirExport() {
+    const sesiones = Store.all().map(resumirSesion);
+    const porTarea = TAREAS.map(T => {
+      const rs = sesiones.map(s => s.tareas.find(t => t.id === T.id)).filter(Boolean);
+      const ok = rs.filter(t => t.resultado === 'completada');
+      return {
+        id: T.id,
+        tarea: T.texto,
+        intentos: rs.length,
+        completadas: ok.length,
+        abandonadas: rs.filter(t => t.resultado === 'abandonada').length,
+        tasa_exito_pct: rs.length ? Math.round((ok.length / rs.length) * 100) : null,
+        tiempo_promedio_s: promedio(ok.map(t => t.tiempo_s)),
+        clics_promedio: promedio(rs.map(t => t.clics)),
+        regresos_promedio: promedio(rs.map(t => t.regresos)),
+        clics_muertos_total: rs.reduce((n, t) => n + t.clics_muertos, 0),
+        errores_formulario_total: rs.reduce((n, t) => n + t.errores_formulario, 0),
+        uso_ayuda_total: rs.reduce((n, t) => n + t.uso_ayuda, 0),
+      };
+    });
+    return {
+      prototipo: 'Amazon México · Prototipo de usabilidad (Grupo 7C)',
+      generado: new Date().toISOString(),
+      participantes: sesiones.length,
+      resumen_por_tarea: porTarea,
+      sesiones,
+    };
+  }
+
+  function descargarJSON() {
+    const datos = construirExport();
+    const blob = new Blob([JSON.stringify(datos, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const f = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    a.href = url;
+    a.download = `metricas_usabilidad_${f.getFullYear()}-${pad(f.getMonth() + 1)}-${pad(f.getDate())}_${pad(f.getHours())}${pad(f.getMinutes())}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  /* ---------- Panel del equipo (oculto) ---------- */
+  function nuevoParticipante() {
+    const s = sesionActiva();
+    if (s && !s.fin) {
+      const t = msDesdeInicio(s);
+      const abierta = (s.tareas || []).find(tr => tr.fin_ms == null);
+      if (abierta) { abierta.fin_ms = t; abierta.duracion_ms = t - abierta.inicio_ms; abierta.resultado = 'sin_terminar'; }
+      s.eventos.push({ t, tipo: 'sesion_cerrada_por_equipo' });
+      s.fin = new Date().toISOString();
+      s.fin_ms = t;
+      Store.upsert(s);
+    }
+    try { sessionStorage.removeItem(SS_ACTIVA); sessionStorage.removeItem(SK_PROTO); } catch { /* bloqueado */ }
+    history.replaceState(null, '', '#inicio');
+    location.reload();
+  }
+
+  function cerrarPanel() {
+    const p = document.getElementById('medPanel');
+    if (p) p.remove();
+  }
+
+  function abrirPanel() {
+    if (document.getElementById('medPanel')) return;
+    const sesiones = Store.all();
+    const activa = idActiva();
+    const filas = sesiones.length
+      ? sesiones.map(s => {
+          const hechas = (s.tareas || []).filter(t => t.resultado === 'completada').length;
+          const estado = s.fin ? `${hechas}/${TAREAS.length} completadas` : 'en curso';
+          return `<li><span>${s.alias}${s.id === activa ? ' <small>(esta pestaña)</small>' : ''}</span><small>${estado}</small></li>`;
+        }).join('')
+      : '<li><small>Aún no hay sesiones guardadas.</small></li>';
+
+    const panel = document.createElement('div');
+    panel.id = 'medPanel';
+    panel.className = 'overlay';
+    panel.innerHTML = `
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="medPT">
+        <h2 id="medPT">Panel de medición (solo equipo)</h2>
+        <p style="margin:0;color:var(--muted)">Sesiones guardadas en este navegador: <strong>${sesiones.length}</strong></p>
+        <ul class="med-lista">${filas}</ul>
+        <div class="med-acts">
+          <button type="button" class="btn primary" data-med="descargar" ${sesiones.length ? '' : 'disabled'}>Descargar JSON</button>
+          <button type="button" class="btn second" data-med="nuevo">Nuevo participante</button>
+          <button type="button" class="btn second med-peligro" data-med="borrar" ${sesiones.length ? '' : 'disabled'}>Borrar todas las sesiones</button>
+          <button type="button" class="btn second" data-med="cerrar">Cerrar</button>
+        </div>
+      </div>`;
+    document.body.appendChild(panel);
+    panel.querySelector('[data-med="cerrar"]').focus();
+
+    let borrarT;
+    panel.addEventListener('click', e => {
+      if (e.target === panel) return cerrarPanel();
+      const b = e.target.closest('[data-med]');
+      if (!b) return;
+      const accion = b.dataset.med;
+      if (accion === 'cerrar') cerrarPanel();
+      else if (accion === 'descargar') descargarJSON();
+      else if (accion === 'nuevo') nuevoParticipante();
+      else if (accion === 'borrar') {
+        if (!b.classList.contains('confirmar')) {
+          b.classList.add('confirmar');
+          b.textContent = '¿Seguro? Se borran todas. Toca otra vez';
+          clearTimeout(borrarT);
+          borrarT = setTimeout(() => { b.classList.remove('confirmar'); b.textContent = 'Borrar todas las sesiones'; }, 5000);
+          return;
+        }
+        Store.saveAll([]);
+        try { sessionStorage.removeItem(SS_ACTIVA); sessionStorage.removeItem(SK_PROTO); } catch { /* bloqueado */ }
+        history.replaceState(null, '', '#inicio');
+        location.reload();
+      }
+    });
+  }
+
+  function atajoPanel() {
+    const PALABRA = 'medir';
+    let buffer = '';
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && document.getElementById('medPanel')) { cerrarPanel(); return; }
+      if (e.altKey && e.shiftKey && e.code === 'KeyM') { e.preventDefault(); abrirPanel(); return; }
+      const t = e.target;
+      const escribiendo = t instanceof Element && (t.closest('input,textarea,select,[contenteditable="true"]'));
+      if (escribiendo || e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
+      buffer = (buffer + e.key.toLowerCase()).slice(-PALABRA.length);
+      if (buffer === PALABRA) { buffer = ''; abrirPanel(); }
+    }, true);
+  }
+
   /* ---------- Arranque ---------- */
   // Al recargar, Chrome restaura el scroll usando un elemento de referencia; como la barra
   // desplaza la página hacia abajo, la restauración la dejaría recorrida. El prototipo ya
   // controla el scroll en cada cambio de pantalla, así que se desactiva la restauración.
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  atajoPanel();
   if (!sesionActiva()) mostrarRegistro();
   else iniciarTareas();
 })();
