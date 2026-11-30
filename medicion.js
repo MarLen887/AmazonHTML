@@ -1,6 +1,7 @@
 /* =====================================================================
    Medición de usabilidad · módulo independiente del prototipo
    Fase 1: registro con alias e inicio de la sesión de medición.
+   Fase 2: barra de tareas y detección automática de tareas completadas.
    - Todas las sesiones se guardan en localStorage (se conservan entre
      participantes en el mismo navegador, para exportarlas al final).
    - La sesión activa se guarda en sessionStorage (una por pestaña).
@@ -57,10 +58,13 @@
     Store.upsert(s);
   }
 
+  const msDesdeInicio = s => Date.now() - Date.parse(s.inicio);
+
   window.Medicion = Object.freeze({
     sesion: sesionActiva,
     registrar,
     todas: () => Store.all(),
+    tareaActual: () => { const s = sesionActiva(); return s && TAREAS[s.tareaIdx] ? TAREAS[s.tareaIdx].id : null; },
   });
 
   /* ---------- Estilos del registro ---------- */
@@ -74,6 +78,20 @@
     #medGate .med-help{color:var(--muted)}
     #medGate .med-err{color:var(--bad);font-weight:600;min-height:1.2em}
     #medGate input[aria-invalid="true"]{border-color:var(--bad)}
+    #medBar{position:sticky;top:0;z-index:45;background:var(--nav2);color:#fff;border-bottom:3px solid var(--cta);transition:background .2s}
+    #medBar .med-in{display:flex;gap:12px;align-items:center;padding:8px 0;min-height:46px}
+    #medBar .med-n{background:var(--cta);color:var(--cta-ink);font-weight:700;border-radius:999px;padding:3px 10px;font-size:12px;white-space:nowrap}
+    #medBar .med-t{margin:0;flex:1;font-weight:600;font-size:15px}
+    #medBar .med-skip{background:transparent;border:1px solid var(--nav-muted);color:#fff;border-radius:16px;padding:5px 12px;font-size:12px;white-space:nowrap}
+    #medBar .med-skip:hover{background:rgba(255,255,255,.1)}
+    #medBar .med-skip.confirmar{background:var(--cta);color:var(--cta-ink);border-color:var(--cta)}
+    #medBar.ok{background:#067d62;border-bottom-color:#067d62}
+    .buy{top:calc(12px + var(--med-h, 0px))}
+    @media (max-width:600px){
+      #medBar .med-in{flex-wrap:wrap;gap:6px 10px}
+      #medBar .med-t{flex-basis:100%;order:3;font-size:14px}
+      #medBar .med-skip{margin-left:auto}
+    }
   `;
   document.head.appendChild(css);
 
@@ -141,6 +159,188 @@
     });
   }
 
+  /* =====================================================================
+     Fase 2 · Tareas
+     Cada tarea define:
+       base(st)       → foto del estado del prototipo al empezar la tarea
+       avance(st, b)  → (opcional) actualiza la foto con pasos intermedios
+       hecha(st, b)   → true cuando la tarea se cumplió
+       detalle(st, b) → (opcional) datos extra que se guardan al completarla
+     `st` es el estado global del prototipo (const S del index.html).
+     ===================================================================== */
+  const proto = () => (typeof S !== 'undefined' ? S : null);
+  const producto = id => (typeof pid === 'function' ? pid(id) : null);
+  const esAudifonoBarato = l => { const p = producto(l.pid); return !!p && p.kind === 'hp' && p.price < 1000; };
+
+  const TAREAS = [
+    {
+      id: 'T1',
+      texto: 'Encuentra unos audífonos inalámbricos de menos de $1,000 y agrégalos al carrito.',
+      base: () => ({}),
+      hecha: st => st.cart.some(esAudifonoBarato),
+      detalle: st => ({ producto: (st.cart.find(esAudifonoBarato) || {}).pid }),
+    },
+    {
+      id: 'T2',
+      texto: 'Compra lo que tienes en el carrito y pide que te lo envíen a tu casa.',
+      base: st => ({ pedidos: st.orders.length }),
+      hecha: (st, b) => st.orders.length > b.pedidos,
+      detalle: st => ({ pedido: st.orders[0].id, total: st.orders[0].total }),
+    },
+    {
+      id: 'T3',
+      texto: 'Ve a tus pedidos y cancela el pedido que acabas de hacer.',
+      base: st => ({
+        cancelados: st.orders.filter(o => o.cancel).map(o => o.id),
+        objetivo: st.orders[0] ? st.orders[0].id : null,
+      }),
+      hecha: (st, b) => st.orders.some(o => o.cancel && !b.cancelados.includes(o.id)),
+      detalle: (st, b) => {
+        const o = st.orders.find(x => x.cancel && !b.cancelados.includes(x.id));
+        return { pedido: o.id, pedidoCorrecto: o.id === b.objetivo };
+      },
+    },
+    {
+      id: 'T4',
+      texto: 'Activa la prueba gratis de Prime y después cancélala.',
+      base: () => ({ primeActivado: false }),
+      avance: (st, b) => { if (st.prime) b.primeActivado = true; },
+      hecha: (st, b) => b.primeActivado && !st.prime,
+    },
+  ];
+
+  function iniciarTarea(s, idx) {
+    const st = proto();
+    s.tareaIdx = idx;
+    if (idx >= TAREAS.length) { s.tareasTerminadas = true; return; }
+    const T = TAREAS[idx];
+    const t = msDesdeInicio(s);
+    s.base = T.base(st);
+    s.tareas = s.tareas || [];
+    s.tareas.push({ id: T.id, inicio_ms: t, fin_ms: null, duracion_ms: null, resultado: null });
+    s.eventos.push({ t, tipo: 'tarea_inicio', tarea: T.id });
+  }
+
+  function cerrarTarea(s, resultado, detalle) {
+    const T = TAREAS[s.tareaIdx];
+    const reg = s.tareas[s.tareas.length - 1];
+    const t = msDesdeInicio(s);
+    reg.fin_ms = t;
+    reg.duracion_ms = t - reg.inicio_ms;
+    reg.resultado = resultado;
+    if (detalle) reg.detalle = detalle;
+    s.eventos.push({ t, tipo: 'tarea_fin', tarea: T.id, resultado });
+    iniciarTarea(s, s.tareaIdx + 1);
+    Store.upsert(s);
+    pintarBarra(s, resultado === 'completada');
+  }
+
+  function revisar() {
+    const s = sesionActiva();
+    const st = proto();
+    if (!s || s.fin || !st || s.tareasTerminadas || !TAREAS[s.tareaIdx]) return;
+    const T = TAREAS[s.tareaIdx];
+    const antes = JSON.stringify(s.base);
+    if (T.avance) T.avance(st, s.base);
+    if (T.hecha(st, s.base)) {
+      cerrarTarea(s, 'completada', T.detalle ? T.detalle(st, s.base) : null);
+    } else if (JSON.stringify(s.base) !== antes) {
+      Store.upsert(s);
+    }
+  }
+
+  /* ---------- Barra de tarea ---------- */
+  let barra, flashT, skipT;
+
+  function crearBarra() {
+    barra = document.createElement('div');
+    barra.id = 'medBar';
+    barra.className = 'bleed';
+    barra.setAttribute('role', 'region');
+    barra.setAttribute('aria-label', 'Tarea de la prueba');
+    barra.innerHTML = `
+      <div class="wrap med-in">
+        <span class="med-n"></span>
+        <p class="med-t" aria-live="polite"></p>
+        <button type="button" class="med-skip">No pude, siguiente</button>
+      </div>`;
+    document.body.prepend(barra);
+
+    const skip = barra.querySelector('.med-skip');
+    skip.addEventListener('click', () => {
+      if (!skip.classList.contains('confirmar')) {
+        skip.classList.add('confirmar');
+        skip.textContent = '¿Seguro? Toca otra vez';
+        clearTimeout(skipT);
+        skipT = setTimeout(restaurarSkip, 4000);
+        return;
+      }
+      restaurarSkip();
+      const s = sesionActiva();
+      if (s && TAREAS[s.tareaIdx] && !s.tareasTerminadas) cerrarTarea(s, 'abandonada');
+    });
+
+    const medir = () => document.documentElement.style.setProperty('--med-h', barra.offsetHeight + 'px');
+    new ResizeObserver(medir).observe(barra);
+    medir();
+  }
+
+  function restaurarSkip() {
+    clearTimeout(skipT);
+    const skip = barra.querySelector('.med-skip');
+    skip.classList.remove('confirmar');
+    skip.textContent = 'No pude, siguiente';
+  }
+
+  function pintarBarra(s, flash) {
+    if (!barra) crearBarra();
+    const n = barra.querySelector('.med-n');
+    const t = barra.querySelector('.med-t');
+    const skip = barra.querySelector('.med-skip');
+    const contenido = () => {
+      barra.classList.remove('ok');
+      if (s.tareasTerminadas) {
+        n.textContent = 'Listo';
+        t.textContent = '¡Terminaste todas las tareas! Gracias por participar.';
+        skip.hidden = true;
+      } else {
+        n.textContent = `Tarea ${s.tareaIdx + 1} de ${TAREAS.length}`;
+        t.textContent = TAREAS[s.tareaIdx].texto;
+        skip.hidden = false;
+      }
+    };
+    clearTimeout(flashT);
+    if (flash) {
+      barra.classList.add('ok');
+      n.textContent = '✓';
+      t.textContent = '¡Tarea completada!';
+      skip.hidden = true;
+      flashT = setTimeout(contenido, 1600);
+    } else {
+      contenido();
+    }
+  }
+
+  function iniciarTareas() {
+    const s = sesionActiva();
+    if (s.tareaIdx === undefined) {
+      iniciarTarea(s, 0);
+      Store.upsert(s);
+    }
+    pintarBarra(s, false);
+
+    // Revisa el estado después de cada interacción (cuando el prototipo ya la procesó)
+    const programar = () => setTimeout(revisar, 0);
+    ['click', 'change', 'submit', 'keyup'].forEach(ev => document.addEventListener(ev, programar, true));
+    window.addEventListener('hashchange', programar);
+    setInterval(revisar, 1500); // respaldo
+  }
+
   /* ---------- Arranque ---------- */
+  // Al recargar, Chrome restaura el scroll usando un elemento de referencia; como la barra
+  // desplaza la página hacia abajo, la restauración la dejaría recorrida. El prototipo ya
+  // controla el scroll en cada cambio de pantalla, así que se desactiva la restauración.
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   if (!sesionActiva()) mostrarRegistro();
+  else iniciarTareas();
 })();
