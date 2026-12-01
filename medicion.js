@@ -648,7 +648,10 @@
 
   /* ---------- Envío automático a la hoja de Google ---------- */
   // Firma de lo enviado: si la sesión cambia (p. ej. se termina después), se vuelve a enviar.
-  const firmaSesion = s => `${(s.eventos || []).length}|${s.fin || ''}`;
+  // ENVIO_VERSION: al subirla, todo lo marcado como enviado se manda otra vez (p. ej. si el
+  // formulario estaba cerrado y Google rechazó los envíos sin que la página pudiera saberlo).
+  const ENVIO_VERSION = 2;
+  const firmaSesion = s => `v${ENVIO_VERSION}|${(s.eventos || []).length}|${s.fin || ''}`;
   const ultimaActividad = s => Date.parse(s.inicio) + ((s.eventos || []).slice(-1)[0] || { t: 0 }).t;
 
   function filaMetricas(s) {
@@ -684,11 +687,11 @@
   }
 
   // Envía las sesiones pendientes de este navegador. `todas` incluye las que no se terminaron.
-  async function sincronizar(todas = false) {
+  async function sincronizar(todas = false, forzar = false) {
     if (METRICAS_FORM_ID === 'PENDIENTE') return { enviadas: 0, fallidas: 0, total: 0 };
     const activa = idActiva();
     const pendientes = Store.all().filter(s => {
-      if (s.enviado_firma === firmaSesion(s)) return false;
+      if (!forzar && s.enviado_firma === firmaSesion(s)) return false;
       if (s.fin || todas) return true;
       return s.id !== activa && Date.now() - ultimaActividad(s) > MIN_INACTIVA_MS;
     });
@@ -809,7 +812,7 @@
       else if (accion === 'enviar') {
         b.disabled = true;
         b.textContent = 'Enviando…';
-        sincronizar(true).then(r => { b.textContent = r.fallidas ? 'No se pudo, revisa internet' : `Listo: ${r.enviadas} enviadas`; });
+        sincronizar(true, true).then(r => { b.textContent = r.fallidas ? 'No se pudo, revisa internet' : `Listo: ${r.enviadas} enviadas`; });
       }
       else if (accion === 'nuevo') nuevoParticipante();
       else if (accion === 'borrar') {
