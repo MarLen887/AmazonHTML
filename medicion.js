@@ -5,7 +5,8 @@
            en segundo plano y botón «Terminar prueba».
    Fase 3: medición oculta (rutas, clics, errores…), panel del equipo y
            exportación a JSON. El panel se abre escribiendo «medir» en la
-           página (fuera de un campo de texto) o con Alt+Shift+M.
+           página (fuera de un campo de texto), con Alt+Shift+M o, en
+           celular, abriendo el enlace con ?medir (p. ej. …/AmazonHTML/?medir).
    Fase 4: pantalla final con el enlace al cuestionario (Google Forms).
    - Todas las sesiones se guardan en localStorage (se conservan entre
      participantes en el mismo navegador, para exportarlas al final).
@@ -577,19 +578,43 @@
     };
   }
 
-  function descargarJSON() {
+  function archivoJSON() {
     const datos = construirExport();
-    const blob = new Blob([JSON.stringify(datos, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
     const f = new Date();
     const pad = n => String(n).padStart(2, '0');
+    const sello = `${f.getFullYear()}-${pad(f.getMonth() + 1)}-${pad(f.getDate())}_${pad(f.getHours())}${pad(f.getMinutes())}`;
+    const quien = datos.sesiones.length === 1 ? `_${datos.sesiones[0].alias}` : '';
+    const nombre = `metricas_usabilidad${quien}_${sello}.json`;
+    return new File([JSON.stringify(datos, null, 2)], nombre, { type: 'application/json' });
+  }
+
+  function descargarJSON() {
+    const archivo = archivoJSON();
+    const url = URL.createObjectURL(archivo);
+    const a = document.createElement('a');
     a.href = url;
-    a.download = `metricas_usabilidad_${f.getFullYear()}-${pad(f.getMonth() + 1)}-${pad(f.getDate())}_${pad(f.getHours())}${pad(f.getMinutes())}.json`;
+    a.download = archivo.name;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  // En celular: comparte el archivo directo (WhatsApp, correo, Drive…) si el navegador lo permite
+  const puedeCompartir = () => {
+    try {
+      const prueba = new File(['{}'], 'prueba.json', { type: 'application/json' });
+      return !!(navigator.share && navigator.canShare && navigator.canShare({ files: [prueba] }));
+    } catch { return false; }
+  };
+
+  async function compartirJSON() {
+    const archivo = archivoJSON();
+    try {
+      await navigator.share({ files: [archivo], title: 'Métricas de usabilidad', text: archivo.name });
+    } catch (e) {
+      if (e && e.name !== 'AbortError') descargarJSON(); // si falla, se descarga normal
+    }
   }
 
   /* ---------- Panel del equipo (oculto) ---------- */
@@ -609,7 +634,7 @@
     if (p) p.remove();
   }
 
-  function abrirPanel() {
+  function abrirPanel(soloRecuperar = false) {
     if (document.getElementById('medPanel')) return;
     const sesiones = Store.all();
     const activa = idActiva();
@@ -619,7 +644,7 @@
           const estado = `${s.fin ? 'terminada' : 'en curso'} · ${hechos}/${LOGROS.length} logros`;
           return `<li><span>${s.alias}${s.id === activa ? ' <small>(esta pestaña)</small>' : ''}</span><small>${estado}</small></li>`;
         }).join('')
-      : '<li><small>Aún no hay sesiones guardadas.</small></li>';
+      : '<li><small>No hay sesiones en este navegador. Abre el enlace en el mismo celular y la misma app o navegador donde hiciste la prueba.</small></li>';
 
     const panel = document.createElement('div');
     panel.id = 'medPanel';
@@ -630,23 +655,27 @@
         <p style="margin:0;color:var(--muted)">Sesiones guardadas en este navegador: <strong>${sesiones.length}</strong></p>
         <ul class="med-lista">${filas}</ul>
         <div class="med-acts">
-          <button type="button" class="btn primary" data-med="descargar" ${sesiones.length ? '' : 'disabled'}>Descargar JSON</button>
+          ${sesiones.length && puedeCompartir() ? '<button type="button" class="btn primary" data-med="compartir">Compartir JSON (WhatsApp, correo…)</button>' : ''}
+          <button type="button" class="btn ${sesiones.length && puedeCompartir() ? 'second' : 'primary'}" data-med="descargar" ${sesiones.length ? '' : 'disabled'}>Descargar JSON</button>
+          ${soloRecuperar ? '' : `
           <button type="button" class="btn second" data-med="nuevo">Nuevo participante</button>
-          <button type="button" class="btn second med-peligro" data-med="borrar" ${sesiones.length ? '' : 'disabled'}>Borrar todas las sesiones</button>
-          <button type="button" class="btn second" data-med="cerrar">Cerrar</button>
+          <button type="button" class="btn second med-peligro" data-med="borrar" ${sesiones.length ? '' : 'disabled'}>Borrar todas las sesiones</button>`}
+          ${soloRecuperar ? '' : '<button type="button" class="btn second" data-med="cerrar">Cerrar</button>'}
         </div>
       </div>`;
     document.body.appendChild(panel);
-    panel.querySelector('[data-med="cerrar"]').focus();
+    const foco = panel.querySelector('[data-med="cerrar"], [data-med="compartir"], [data-med="descargar"]');
+    if (foco) foco.focus();
 
     let borrarT;
     panel.addEventListener('click', e => {
-      if (e.target === panel) return cerrarPanel();
+      if (e.target === panel && !soloRecuperar) return cerrarPanel();
       const b = e.target.closest('[data-med]');
       if (!b) return;
       const accion = b.dataset.med;
       if (accion === 'cerrar') cerrarPanel();
       else if (accion === 'descargar') descargarJSON();
+      else if (accion === 'compartir') compartirJSON();
       else if (accion === 'nuevo') nuevoParticipante();
       else if (accion === 'borrar') {
         if (!b.classList.contains('confirmar')) {
@@ -680,6 +709,10 @@
 
   /* ---------- Arranque ---------- */
   atajoPanel();
-  if (!sesionActiva()) mostrarRegistro();
+  if (new URLSearchParams(location.search).has('medir')) {
+    // Modo recuperación (pensado para celular): solo el panel para descargar o compartir
+    // las métricas guardadas en este navegador. No pide alias ni mide nada.
+    abrirPanel(true);
+  } else if (!sesionActiva()) mostrarRegistro();
   else iniciarSesion();
 })();
