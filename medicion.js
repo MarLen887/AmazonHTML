@@ -5,8 +5,12 @@
            en segundo plano y botón «Terminar prueba».
    Fase 3: medición oculta (rutas, clics, errores…), panel del equipo y
            exportación a JSON. El panel se abre escribiendo «medir» en la
-           página (fuera de un campo de texto) o con Alt+Shift+M.
+           página (fuera de un campo de texto), con Alt+Shift+M o, en
+           celular, abriendo el enlace con ?medir (p. ej. …/AmazonHTML/?medir).
    Fase 4: pantalla final con el enlace al cuestionario (Google Forms).
+   Envío automático: cada sesión terminada se manda sola a una hoja de
+           Google (a través de un formulario oculto). Abrir el enlace con
+           ?medir manda todo lo guardado en ese navegador.
    - Todas las sesiones se guardan en localStorage (se conservan entre
      participantes en el mismo navegador, para exportarlas al final).
    - La sesión activa se guarda en sessionStorage (una por pestaña).
@@ -23,6 +27,26 @@
   // Campo del alias para dejarlo prellenado, p. ej. 'entry.123456789'.
   // Se obtiene en Forms: ⋮ → «Obtener enlace prellenado». Vacío = el usuario escribe su alias.
   const FORM_CAMPO_ALIAS = 'entry.1692292991';
+
+  /* ---------- Envío automático de métricas (formulario oculto → hoja de Google) ---------- */
+  const METRICAS_FORM_ID = '1FAIpQLScbOeLJ2sk16xmaWhu3rM28HIrTiuLkpVojEdwO3L805uiutQ';
+  const METRICAS_URL = `https://docs.google.com/forms/d/e/${METRICAS_FORM_ID}/formResponse`;
+  const METRICAS_CAMPOS = {
+    alias: 'entry.795270609',
+    duracion_s: 'entry.541652326',
+    logros: 'entry.1231406571',
+    clics: 'entry.242518794',
+    clics_muertos: 'entry.1004031174',
+    cambios_de_pantalla: 'entry.1822296712',
+    regresos: 'entry.563144213',
+    busquedas: 'entry.116285104',
+    errores_formulario: 'entry.1769321161',
+    uso_ayuda: 'entry.1987480284',
+    terminada_por: 'entry.969222854',
+    detalle_json: 'entry.59656097',
+  };
+  const MAX_DETALLE = 40000; // caracteres; si se pasa, se omiten los eventos crudos
+  const MIN_INACTIVA_MS = 30 * 60 * 1000; // sesión sin terminar y sin actividad: se envía igual
 
   /* ---------- Almacenamiento ---------- */
   const Store = {
@@ -107,6 +131,11 @@
     #medFin .med-alias{display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:10px 14px;width:100%}
     #medFin .med-alias code{font-size:18px;font-weight:700;color:var(--ink)}
     #medFin a.btn{text-decoration:none;display:block;box-sizing:border-box;text-align:center}
+    #medRecup{z-index:250}
+    #medRecup .modal{max-width:420px;text-align:center;justify-items:center}
+    #medRecup h2{margin:0;font-size:24px}
+    #medRecup p{margin:0;color:var(--muted);font-size:16px}
+    #medRecup .med-ico{font-size:52px;line-height:1}
     #medPanel{z-index:300}
     #medPanel .modal{max-width:520px}
     #medPanel h2{margin:0;font-size:20px}
@@ -316,6 +345,7 @@
     cerrarSesion(s, por);
     actualizarBoton(s);
     mostrarFinal(s);
+    sincronizar();
   }
 
   function iniciarSesion() {
@@ -577,19 +607,143 @@
     };
   }
 
-  function descargarJSON() {
+  function archivoJSON() {
     const datos = construirExport();
-    const blob = new Blob([JSON.stringify(datos, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
     const f = new Date();
     const pad = n => String(n).padStart(2, '0');
+    const sello = `${f.getFullYear()}-${pad(f.getMonth() + 1)}-${pad(f.getDate())}_${pad(f.getHours())}${pad(f.getMinutes())}`;
+    const quien = datos.sesiones.length === 1 ? `_${datos.sesiones[0].alias}` : '';
+    const nombre = `metricas_usabilidad${quien}_${sello}.json`;
+    return new File([JSON.stringify(datos, null, 2)], nombre, { type: 'application/json' });
+  }
+
+  function descargarJSON() {
+    const archivo = archivoJSON();
+    const url = URL.createObjectURL(archivo);
+    const a = document.createElement('a');
     a.href = url;
-    a.download = `metricas_usabilidad_${f.getFullYear()}-${pad(f.getMonth() + 1)}-${pad(f.getDate())}_${pad(f.getHours())}${pad(f.getMinutes())}.json`;
+    a.download = archivo.name;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  // En celular: comparte el archivo directo (WhatsApp, correo, Drive…) si el navegador lo permite
+  const puedeCompartir = () => {
+    try {
+      const prueba = new File(['{}'], 'prueba.json', { type: 'application/json' });
+      return !!(navigator.share && navigator.canShare && navigator.canShare({ files: [prueba] }));
+    } catch { return false; }
+  };
+
+  async function compartirJSON() {
+    const archivo = archivoJSON();
+    try {
+      await navigator.share({ files: [archivo], title: 'Métricas de usabilidad', text: archivo.name });
+    } catch (e) {
+      if (e && e.name !== 'AbortError') descargarJSON(); // si falla, se descarga normal
+    }
+  }
+
+  /* ---------- Envío automático a la hoja de Google ---------- */
+  // Firma de lo enviado: si la sesión cambia (p. ej. se termina después), se vuelve a enviar.
+  const firmaSesion = s => `${(s.eventos || []).length}|${s.fin || ''}`;
+  const ultimaActividad = s => Date.parse(s.inicio) + ((s.eventos || []).slice(-1)[0] || { t: 0 }).t;
+
+  function filaMetricas(s) {
+    const r = resumirSesion(s);
+    const logrados = r.logros.filter(l => l.logrado);
+    const detalle = { ...r };
+    if (s.tareas) detalle.tareas_version_anterior = s.tareas; // sesiones de la versión con barra de tareas
+    let json = JSON.stringify(detalle);
+    if (json.length > MAX_DETALLE) { delete detalle.eventos; detalle.eventos_omitidos = true; json = JSON.stringify(detalle); }
+    const t = r.totales;
+    return {
+      alias: r.alias,
+      duracion_s: r.duracion_total_s,
+      logros: `${logrados.length}/${LOGROS.length}` + (logrados.length ? `: ${logrados.map(l => l.id).join(', ')}` : ''),
+      clics: t.clics,
+      clics_muertos: t.clics_muertos,
+      cambios_de_pantalla: t.cambios_de_pantalla,
+      regresos: t.regresos,
+      busquedas: t.busquedas,
+      errores_formulario: t.errores_formulario,
+      uso_ayuda: t.uso_ayuda,
+      terminada_por: r.terminada_por || (s.fin ? 'terminada' : 'sin_terminar'),
+      detalle_json: json,
+    };
+  }
+
+  async function enviarSesion(s) {
+    const fila = filaMetricas(s);
+    const body = new URLSearchParams();
+    Object.entries(METRICAS_CAMPOS).forEach(([k, entry]) => body.append(entry, String(fila[k])));
+    // Google Forms no permite leer la respuesta (no-cors): si la red responde, se da por enviada.
+    await fetch(METRICAS_URL, { method: 'POST', mode: 'no-cors', body, keepalive: body.toString().length < 60000 });
+  }
+
+  // Envía las sesiones pendientes de este navegador. `todas` incluye las que no se terminaron.
+  async function sincronizar(todas = false) {
+    if (METRICAS_FORM_ID === 'PENDIENTE') return { enviadas: 0, fallidas: 0, total: 0 };
+    const activa = idActiva();
+    const pendientes = Store.all().filter(s => {
+      if (s.enviado_firma === firmaSesion(s)) return false;
+      if (s.fin || todas) return true;
+      return s.id !== activa && Date.now() - ultimaActividad(s) > MIN_INACTIVA_MS;
+    });
+    let enviadas = 0, fallidas = 0;
+    for (const s of pendientes) {
+      try {
+        await enviarSesion(s);
+        const actual = Store.get(s.id) || s;
+        actual.enviado_firma = firmaSesion(s);
+        actual.enviado_en = new Date().toISOString();
+        Store.upsert(actual);
+        enviadas++;
+      } catch {
+        fallidas++;
+      }
+    }
+    return { enviadas, fallidas, total: Store.all().length };
+  }
+
+  /* ---------- Pantalla de recuperación (?medir), pensada para celular ---------- */
+  function pantallaRecuperacion() {
+    const v = document.createElement('div');
+    v.id = 'medRecup';
+    v.className = 'overlay';
+    v.innerHTML = `
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="medRT" aria-live="polite">
+        <div class="med-ico" aria-hidden="true">⏳</div>
+        <h2 id="medRT">Enviando tus datos…</h2>
+        <p>Espera unos segundos, no cierres esta página.</p>
+      </div>`;
+    document.body.appendChild(v);
+    const pintar = (ico, titulo, texto, extra = '') => {
+      v.querySelector('.modal').innerHTML = `
+        <div class="med-ico" aria-hidden="true">${ico}</div>
+        <h2 id="medRT">${titulo}</h2>
+        <p>${texto}</p>${extra}
+        <button type="button" class="link" data-r="equipo">Opciones del equipo</button>`;
+    };
+    v.addEventListener('click', e => {
+      if (e.target.closest('[data-r="equipo"]')) { v.remove(); abrirPanel(true); }
+    });
+
+    const hay = Store.all().length;
+    if (!hay) {
+      pintar('🔍', 'No encontramos tu prueba en este celular',
+        'Si la vez pasada abriste el link desde otra app (por ejemplo desde WhatsApp o desde Chrome), ábrelo otra vez desde esa misma app.');
+      return;
+    }
+    sincronizar(true).then(r => {
+      if (r.fallidas) {
+        pintar('📶', 'No se pudieron enviar', 'Revisa que tengas internet y vuelve a abrir el link.');
+      } else {
+        pintar('✅', '¡Listo, gracias!', 'Tus datos ya se enviaron. Ya puedes cerrar esta página.');
+      }
+    });
   }
 
   /* ---------- Panel del equipo (oculto) ---------- */
@@ -600,8 +754,8 @@
       cerrarSesion(sesionActiva(), 'equipo');
     }
     try { sessionStorage.removeItem(SS_ACTIVA); sessionStorage.removeItem(SK_PROTO); } catch { /* bloqueado */ }
-    history.replaceState(null, '', '#inicio');
-    location.reload();
+    const recargar = () => { history.replaceState(null, '', '#inicio'); location.reload(); };
+    sincronizar().then(recargar, recargar);
   }
 
   function cerrarPanel() {
@@ -609,7 +763,7 @@
     if (p) p.remove();
   }
 
-  function abrirPanel() {
+  function abrirPanel(soloRecuperar = false) {
     if (document.getElementById('medPanel')) return;
     const sesiones = Store.all();
     const activa = idActiva();
@@ -619,7 +773,7 @@
           const estado = `${s.fin ? 'terminada' : 'en curso'} · ${hechos}/${LOGROS.length} logros`;
           return `<li><span>${s.alias}${s.id === activa ? ' <small>(esta pestaña)</small>' : ''}</span><small>${estado}</small></li>`;
         }).join('')
-      : '<li><small>Aún no hay sesiones guardadas.</small></li>';
+      : '<li><small>No hay sesiones en este navegador. Abre el enlace en el mismo celular y la misma app o navegador donde hiciste la prueba.</small></li>';
 
     const panel = document.createElement('div');
     panel.id = 'medPanel';
@@ -630,23 +784,33 @@
         <p style="margin:0;color:var(--muted)">Sesiones guardadas en este navegador: <strong>${sesiones.length}</strong></p>
         <ul class="med-lista">${filas}</ul>
         <div class="med-acts">
-          <button type="button" class="btn primary" data-med="descargar" ${sesiones.length ? '' : 'disabled'}>Descargar JSON</button>
+          ${METRICAS_FORM_ID !== 'PENDIENTE' && sesiones.length ? '<button type="button" class="btn second" data-med="enviar">Enviar a la hoja de Google</button>' : ''}
+          ${sesiones.length && puedeCompartir() ? '<button type="button" class="btn primary" data-med="compartir">Compartir JSON (WhatsApp, correo…)</button>' : ''}
+          <button type="button" class="btn ${sesiones.length && puedeCompartir() ? 'second' : 'primary'}" data-med="descargar" ${sesiones.length ? '' : 'disabled'}>Descargar JSON</button>
+          ${soloRecuperar ? '' : `
           <button type="button" class="btn second" data-med="nuevo">Nuevo participante</button>
-          <button type="button" class="btn second med-peligro" data-med="borrar" ${sesiones.length ? '' : 'disabled'}>Borrar todas las sesiones</button>
-          <button type="button" class="btn second" data-med="cerrar">Cerrar</button>
+          <button type="button" class="btn second med-peligro" data-med="borrar" ${sesiones.length ? '' : 'disabled'}>Borrar todas las sesiones</button>`}
+          ${soloRecuperar ? '' : '<button type="button" class="btn second" data-med="cerrar">Cerrar</button>'}
         </div>
       </div>`;
     document.body.appendChild(panel);
-    panel.querySelector('[data-med="cerrar"]').focus();
+    const foco = panel.querySelector('[data-med="cerrar"], [data-med="compartir"], [data-med="descargar"]');
+    if (foco) foco.focus();
 
     let borrarT;
     panel.addEventListener('click', e => {
-      if (e.target === panel) return cerrarPanel();
+      if (e.target === panel && !soloRecuperar) return cerrarPanel();
       const b = e.target.closest('[data-med]');
       if (!b) return;
       const accion = b.dataset.med;
       if (accion === 'cerrar') cerrarPanel();
       else if (accion === 'descargar') descargarJSON();
+      else if (accion === 'compartir') compartirJSON();
+      else if (accion === 'enviar') {
+        b.disabled = true;
+        b.textContent = 'Enviando…';
+        sincronizar(true).then(r => { b.textContent = r.fallidas ? 'No se pudo, revisa internet' : `Listo: ${r.enviadas} enviadas`; });
+      }
       else if (accion === 'nuevo') nuevoParticipante();
       else if (accion === 'borrar') {
         if (!b.classList.contains('confirmar')) {
@@ -680,6 +844,13 @@
 
   /* ---------- Arranque ---------- */
   atajoPanel();
-  if (!sesionActiva()) mostrarRegistro();
-  else iniciarSesion();
+  if (new URLSearchParams(location.search).has('medir')) {
+    // Modo recuperación (pensado para celular): manda solo todo lo guardado en este navegador
+    // y muestra «¡Listo!». No pide alias ni mide nada.
+    pantallaRecuperacion();
+  } else {
+    if (!sesionActiva()) mostrarRegistro();
+    else iniciarSesion();
+    sincronizar(); // manda sesiones terminadas (o abandonadas) que hayan quedado sin enviar
+  }
 })();
