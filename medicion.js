@@ -21,7 +21,7 @@
   const FORM_URL = 'https://docs.google.com/forms/d/e/1FAIpQLSfBheFNBMDWFUHd1OXFqQCOFwFFRrlpcmCq9roUMRPvaIgPOg/viewform';
   // Campo del alias para dejarlo prellenado, p. ej. 'entry.123456789'.
   // Se obtiene en Forms: ⋮ → «Obtener enlace prellenado». Vacío = el usuario escribe su alias.
-  const FORM_CAMPO_ALIAS = '';
+  const FORM_CAMPO_ALIAS = 'entry.1692292991';
 
   /* ---------- Almacenamiento ---------- */
   const Store = {
@@ -181,7 +181,9 @@
       Store.upsert(s);
       try {
         sessionStorage.setItem(SS_ACTIVA, s.id);
-        sessionStorage.removeItem(SK_PROTO); // cada participante empieza con carrito y pedidos limpios
+        // Cada participante empieza con carrito vacío y sin los pedidos de ejemplo del prototipo:
+        // solo verá en «Mis pedidos» lo que él mismo compre.
+        sessionStorage.setItem(SK_PROTO, JSON.stringify({ orders: [] }));
       } catch { /* sessionStorage bloqueado */ }
       history.replaceState(null, '', '#inicio');
       location.reload();
